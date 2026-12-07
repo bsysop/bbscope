@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/sw33tLie/bbscope/v2/internal/utils"
 	"github.com/sw33tLie/bbscope/v2/pkg/platforms"
 	"github.com/sw33tLie/bbscope/v2/pkg/scope"
 	"github.com/sw33tLie/bbscope/v2/pkg/whttp"
@@ -65,18 +64,17 @@ func (p *Poller) ListProgramHandles(ctx context.Context, opts platforms.PollOpti
 
 		records := gjson.Get(body, "records").Array()
 		for _, record := range records {
-			// Keep both Open (3) and Suspended (4) programs. Suspended is Intigriti's
-			// paused state (the pause badge in the UI); we still fetch these so we can
-			// flag them as paused (-> disabled) rather than dropping them and deleting
-			// their stored scope.
+			// Open (3) and Suspended (4) programs are kept (see includeProgram). Suspended
+			// is Intigriti's paused state (the pause badge in the UI); we still fetch these
+			// so we can flag them as paused (-> disabled) rather than dropping them and
+			// deleting their stored scope.
 			statusID := record.Get("status.id").Int()
-			if statusID != 3 && statusID != 4 {
-				continue
-			}
-
 			id := record.Get("id").String()
 			maxBounty := record.Get("maxBounty.value").Int()
 			confidentialityLevel := record.Get("confidentialityLevel.id").Int()
+			if !includeProgram(statusID, confidentialityLevel, maxBounty, opts) {
+				continue
+			}
 			programPathParts := strings.Split(record.Get("webLinks.detail").String(), "=")
 			if len(programPathParts) < 2 {
 				continue
@@ -90,15 +88,10 @@ func (p *Poller) ListProgramHandles(ctx context.Context, opts platforms.PollOpti
 				handle = parts[len(parts)-2] + "/" + parts[len(parts)-1]
 			}
 
-			// Filtering logic from GetAllProgramsScope
-			if (opts.PrivateOnly && confidentialityLevel != 4) || !opts.PrivateOnly {
-				if (opts.BountyOnly && maxBounty != 0) || !opts.BountyOnly {
-					p.urlToID[handle] = id
-					p.handleToURL[handle] = url
-					p.pausedSet[handle] = statusID == 4
-					handles = append(handles, handle)
-				}
-			}
+			p.urlToID[handle] = id
+			p.handleToURL[handle] = url
+			p.pausedSet[handle] = statusID == 4
+			handles = append(handles, handle)
 		}
 
 		offset += len(records)
@@ -107,6 +100,21 @@ func (p *Poller) ListProgramHandles(ctx context.Context, opts platforms.PollOpti
 		}
 	}
 	return handles, nil
+}
+
+func includeProgram(statusID, confidentialityLevel, maxBounty int64, opts platforms.PollOptions) bool {
+	// 3 = Open, 4 = Suspended. Suspended programs remain included by default
+	// for compatibility, but --active-only restricts the result to Open.
+	if statusID != 3 && statusID != 4 {
+		return false
+	}
+	if opts.ActiveOnly && statusID != 3 {
+		return false
+	}
+	if opts.PrivateOnly && confidentialityLevel == 4 {
+		return false
+	}
+	return !opts.BountyOnly || maxBounty != 0
 }
 
 func (p *Poller) FetchProgramScope(ctx context.Context, handle string, opts platforms.PollOptions) (scope.ProgramData, error) {
@@ -134,35 +142,48 @@ func (p *Poller) FetchProgramScope(ctx context.Context, handle string, opts plat
 		return pData, err
 	}
 
-	if res.StatusCode == 401 {
-		utils.Log.Fatal("Invalid auth token")
+	retry, responseErr := scopeResponseDisposition(handle, res.StatusCode, res.BodyString)
+	if responseErr != nil {
+		return pData, responseErr
+	}
+	if retry {
+		select {
+		case <-ctx.Done():
+			return pData, ctx.Err()
+		case <-time.After(2 * time.Second):
+			return p.FetchProgramScope(ctx, handle, opts)
+		}
 	}
 
-	if strings.Contains(res.BodyString, "Request blocked") {
-		utils.Log.Info("Rate limited. Retrying...")
-		time.Sleep(2 * time.Second)
-		return p.FetchProgramScope(ctx, handle, opts)
-	}
-
+	parsed := parseProgramScope(pData.Url, res.BodyString, opts)
+	parsed.Paused = pData.Paused
 	// Extract program-level brief from rulesOfEngagement.content.description
 	if !opts.SkipBrief {
-		pData.Brief = gjson.Get(res.BodyString, "rulesOfEngagement.content.description").String()
+		parsed.Brief = gjson.Get(res.BodyString, "rulesOfEngagement.content.description").String()
 	}
+	return parsed, nil
+}
 
-	// First pass: collect targets and determine if program is BBP.
-	// A program is BBP if at least one in-scope target has a tier other than "No Bounty".
-	type target struct {
-		endpoint    string
-		category    string
-		description string
-		inScope     bool
+func scopeResponseDisposition(handle string, statusCode int, body string) (retry bool, err error) {
+	if statusCode == 401 {
+		return false, fmt.Errorf("invalid Intigriti auth token")
 	}
-	var targets []target
-	isBBP := false
+	if strings.Contains(body, "Request blocked") {
+		return true, nil
+	}
+	if statusCode != 200 {
+		return false, fmt.Errorf("fetching Intigriti scope for %s failed with status %d", handle, statusCode)
+	}
+	return false, nil
+}
+
+func parseProgramScope(programURL, body string, opts platforms.PollOptions) scope.ProgramData {
+	pData := scope.ProgramData{Url: programURL}
+	offersBounties := false
 
 	allowedCategories := getCategoryIDs(opts.Categories)
 
-	contentArray := gjson.Get(res.BodyString, "domains.content")
+	contentArray := gjson.Get(body, "domains.content")
 	contentArray.ForEach(func(key, value gjson.Result) bool {
 		endpoint := value.Get("endpoint").String()
 		categoryID := value.Get("type.id").Int()
@@ -172,44 +193,34 @@ func (p *Poller) FetchProgramScope(ctx context.Context, handle string, opts plat
 		description := value.Get("description").Str
 
 		if tierID != 5 { // Not out-of-scope
+			isPaidTarget := tierID > 1 && tierID < 5 && !strings.EqualFold(strings.TrimSpace(tierValue), "No Bounty")
+			if isPaidTarget {
+				offersBounties = true
+			}
+			if opts.BountyOnly && !isPaidTarget {
+				return true
+			}
 			if allowedCategories == nil || isInArray(int(categoryID), allowedCategories) {
-				targets = append(targets, target{
-					endpoint:    endpoint,
-					category:    categoryValue,
-					description: strings.ReplaceAll(description, "\n", "  "),
-					inScope:     true,
+				pData.InScope = append(pData.InScope, scope.ScopeElement{
+					Target:      endpoint,
+					Category:    categoryValue,
+					Description: strings.ReplaceAll(description, "\n", "  "),
+					IsBBP:       isPaidTarget,
 				})
-				if tierValue != "No Bounty" {
-					isBBP = true
-				}
 			}
 		} else {
-			targets = append(targets, target{
-				endpoint:    endpoint,
-				category:    categoryValue,
-				description: strings.ReplaceAll(description, "\n", "  "),
-				inScope:     false,
+			pData.OutOfScope = append(pData.OutOfScope, scope.ScopeElement{
+				Target:      endpoint,
+				Category:    categoryValue,
+				Description: strings.ReplaceAll(description, "\n", "  "),
+				IsBBP:       false,
 			})
 		}
 		return true
 	})
 
-	// Second pass: build ScopeElements with IsBBP set
-	for _, t := range targets {
-		elem := scope.ScopeElement{
-			Target:      t.endpoint,
-			Description: t.description,
-			Category:    t.category,
-			IsBBP:       isBBP,
-		}
-		if t.inScope {
-			pData.InScope = append(pData.InScope, elem)
-		} else {
-			pData.OutOfScope = append(pData.OutOfScope, elem)
-		}
-	}
-
-	return pData, nil
+	pData.OffersBounties = &offersBounties
+	return pData
 }
 
 // Unified categories to the type IDs used in domains.content[].type.id.

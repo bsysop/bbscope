@@ -8,6 +8,7 @@ import (
 
 	"github.com/spf13/cobra"
 	"github.com/sw33tLie/bbscope/v2/internal/utils"
+	"github.com/sw33tLie/bbscope/v2/pkg/storage"
 	"github.com/sw33tLie/bbscope/v2/pkg/whttp"
 
 	homedir "github.com/mitchellh/go-homedir"
@@ -165,7 +166,7 @@ func GetDBConnectionString() (string, error) {
 	if pw != "" {
 		return buildKVDSN(rawURL, pw)
 	}
-	return rawURL, nil
+	return storage.NormalizeConnectionString(rawURL), nil
 }
 
 // buildKVDSN extracts connection parameters from a postgres URL (even one whose

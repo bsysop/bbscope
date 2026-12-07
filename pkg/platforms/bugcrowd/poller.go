@@ -81,10 +81,16 @@ func (p *Poller) ListProgramHandles(ctx context.Context, opts platforms.PollOpti
 }
 
 func (p *Poller) FetchProgramScope(ctx context.Context, handle string, opts platforms.PollOptions) (scope.ProgramData, error) {
-	cats := "all"
-	pd, err := GetProgramScope(handle, cats, p.token, opts.SkipBrief)
+	pd, err := GetProgramScope(handle, opts.Categories, p.token, opts.SkipBrief)
 	if err != nil {
-		return scope.ProgramData{Url: strings.TrimPrefix(handle, "/")}, err
+		// GetProgramScope sets the full program URL before fetching anything. Return it
+		// so the poller still counts the program as listed: a bare handle never matches
+		// the stored URL, and SyncPlatformPrograms would disable the program and delete
+		// its targets over a transient fetch error.
+		if pd.Url == "" {
+			pd.Url = strings.TrimPrefix(handle, "/")
+		}
+		return scope.ProgramData{Url: pd.Url}, err
 	}
 
 	// Set IsBBP on all targets based on whether the handle was listed as bug_bounty

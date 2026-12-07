@@ -673,7 +673,7 @@ func GetProgramScope(handle string, categories string, token string, skipBrief b
 		}
 
 		if getBriefVersionDocument != "" {
-			err = extractScopeFromEngagement(getBriefVersionDocument, token, skipBrief, &pData)
+			err = extractScopeFromEngagement(getBriefVersionDocument, categories, token, skipBrief, &pData)
 			if err != nil {
 				return pData, err
 			}
@@ -746,31 +746,36 @@ func getEngagementBriefVersionDocument(handle string, token string) (string, err
 		return "", err
 	}
 
-	div := doc.Find("div[data-react-class='ResearcherEngagementBrief']")
-
-	// Get the value of the data-api-endpoints attribute
-	apiEndpointsJSON, exists := div.Attr("data-api-endpoints")
-	if !exists {
-		// This will be triggered when using a non-2FA token and
+	endpoint := engagementBriefEndpoint(doc)
+	if endpoint == "" {
 		if strings.Contains(res.BodyString, "ResearcherEngagementCompliance") {
-			utils.Log.Warn("Compliance required! Skipping: ", "https://bugcrowd.com"+handle)
-		} else {
-			utils.Log.Warn("data-api-endpoints attribute not found at https://bugcrowd.com"+handle, res.StatusCode)
+			return "", fmt.Errorf("compliance is required to access https://bugcrowd.com%s", handle)
+		}
+		return "", fmt.Errorf("engagement brief endpoint not found at https://bugcrowd.com%s (status %d)", handle, res.StatusCode)
+	}
+
+	return endpoint + ".json", nil
+}
+
+func engagementBriefEndpoint(doc *goquery.Document) string {
+	const endpointPath = "engagementBriefApi.getBriefVersionDocument"
+
+	if endpointsJSON, exists := doc.Find("div[data-react-class='ResearcherEngagementBrief']").Attr("data-api-endpoints"); exists {
+		if endpoint := gjson.Get(endpointsJSON, endpointPath).String(); endpoint != "" {
+			return endpoint
 		}
 	}
 
-	return gjson.Get(apiEndpointsJSON, "engagementBriefApi.getBriefVersionDocument").String() + ".json", nil
+	var endpoint string
+	doc.Find("[data-api-endpoints]").EachWithBreak(func(_ int, selection *goquery.Selection) bool {
+		endpointsJSON, _ := selection.Attr("data-api-endpoints")
+		endpoint = gjson.Get(endpointsJSON, endpointPath).String()
+		return endpoint == ""
+	})
+	return endpoint
 }
 
-func extractScopeFromEngagement(getBriefVersionDocument string, token string, skipBrief bool, pData *scope.ProgramData) (err error) {
-	if getBriefVersionDocument == ".json" {
-		utils.Log.Warn("Compliance required! Empty Extraction URL (Skipping)...")
-		pData.InScope = append(pData.InScope, scope.ScopeElement{
-			Target:      "2FA_REQUIRED",
-			Description: "Two-Factor Authentication is required to access this program.",
-		})
-		return nil
-	}
+func extractScopeFromEngagement(getBriefVersionDocument, categories, token string, skipBrief bool, pData *scope.ProgramData) (err error) {
 	headers := []whttp.WHTTPHeader{
 		{Name: "User-Agent", Value: USER_AGENT},
 		{Name: "Accept", Value: "*/*"},
@@ -794,21 +799,29 @@ func extractScopeFromEngagement(getBriefVersionDocument string, token string, sk
 		return errors.New(WAF_BANNED_ERROR)
 	}
 
+	applyEngagementStatusAndBrief(res.BodyString, skipBrief, pData)
+	appendScopeFromEngagementJSON(res.BodyString, categories, pData)
+	return nil
+}
+
+// applyEngagementStatusAndBrief reads program-level metadata from a brief version
+// document: the paused flag and, unless skipBrief, the program brief.
+func applyEngagementStatusAndBrief(body string, skipBrief bool, pData *scope.ProgramData) {
 	// Detect a paused engagement. Bugcrowd marks this in the brief version document as
 	// data.engagement.state == "in_progress_paused" (vs "in_progress" when active) with a
 	// non-empty pausedReason. Flagging it lets the poller mark the program disabled while
 	// keeping its stored scope, instead of continuing to treat a paused program as active.
-	if gjson.Get(res.BodyString, "data.engagement.state").String() == "in_progress_paused" ||
-		gjson.Get(res.BodyString, "pausedReason").String() != "" {
+	if gjson.Get(body, "data.engagement.state").String() == "in_progress_paused" ||
+		gjson.Get(body, "pausedReason").String() != "" {
 		pData.Paused = true
 	}
 
 	// Extract program brief (skipped on daily polls; use --brief for monthly updates).
 	if !skipBrief {
 		if pData.Brief == "" {
-			pData.Brief = gjson.Get(res.BodyString, "data.brief.description").String()
+			pData.Brief = gjson.Get(body, "data.brief.description").String()
 			if pData.Brief == "" {
-				pData.Brief = gjson.Get(res.BodyString, "data.brief.tagline").String()
+				pData.Brief = gjson.Get(body, "data.brief.tagline").String()
 			}
 		}
 
@@ -816,22 +829,24 @@ func extractScopeFromEngagement(getBriefVersionDocument string, token string, sk
 		// security-contact emails (e.g. wls-security@sap.com). Bugcrowd keeps this in a
 		// field separate from the description, so it must be captured explicitly or the
 		// contact/reporting instructions are lost.
-		if tov := gjson.Get(res.BodyString, "data.brief.targetsOverview").String(); tov != "" {
+		if tov := gjson.Get(body, "data.brief.targetsOverview").String(); tov != "" {
 			pData.Brief += "\n\n" + tov
 		}
 
 		// Collect scope group descriptionHtml values (e.g. out-of-scope vulnerability types).
 		// These describe what the program will NOT accept, separate from the target list.
-		gjson.Get(res.BodyString, "data.scope").ForEach(func(_, group gjson.Result) bool {
+		gjson.Get(body, "data.scope").ForEach(func(_, group gjson.Result) bool {
 			if html := group.Get("descriptionHtml").String(); html != "" {
 				pData.Brief += "\n\n" + html
 			}
 			return true
 		})
 	}
+}
 
-	// Extract the "scope" array from the JSON
-	scopeArray := gjson.Get(res.BodyString, "data.scope")
+func appendScopeFromEngagementJSON(body, categories string, pData *scope.ProgramData) {
+	selectedCategories := scope.GetAllStringsForCategories(categories)
+	scopeArray := gjson.Get(body, "data.scope")
 
 	// Iterate over each element of the "scope" array
 	scopeArray.ForEach(func(key, value gjson.Result) bool {
@@ -844,19 +859,20 @@ func extractScopeFromEngagement(getBriefVersionDocument string, token string, sk
 		// Iterate over each object in the "targets" array
 		targetsArray.ForEach(func(objectKey, objectValue gjson.Result) bool {
 			// Extract the "name", "uri", "category", and "description" fields for each object
-			name := objectValue.Get("name").String()
-			uri := objectValue.Get("uri").String()
+			name := strings.TrimSpace(objectValue.Get("name").String())
+			uri := strings.TrimSpace(objectValue.Get("uri").String())
 			category := objectValue.Get("category").String()
 			description := objectValue.Get("description").String()
 
-			if uri == "" {
-				uri = name
+			if !bugcrowdCategorySelected(category, selectedCategories) {
+				return true
 			}
+			target := chooseBugcrowdTarget(name, uri)
 
 			if inScope {
-				pData.InScope = append(pData.InScope, scope.ScopeElement{Target: uri, Description: description, Category: category})
+				pData.InScope = append(pData.InScope, scope.ScopeElement{Target: target, Description: description, Category: category})
 			} else {
-				pData.OutOfScope = append(pData.OutOfScope, scope.ScopeElement{Target: uri, Description: description, Category: category})
+				pData.OutOfScope = append(pData.OutOfScope, scope.ScopeElement{Target: target, Description: description, Category: category})
 			}
 
 			return true
@@ -865,7 +881,6 @@ func extractScopeFromEngagement(getBriefVersionDocument string, token string, sk
 		return true
 	})
 
-	return nil
 }
 
 func extractScopeFromTargetGroups(url string, categories string, token string, pData *scope.ProgramData) error {
@@ -953,20 +968,12 @@ func extractScopeFromTargetTable(scopeTableURL string, categories string, token 
 		description := gjson.Get(json, targetPath+".description").String()
 
 		// If selectedCategories is not nil (i.e., not "all"), then we filter.
-		if selectedCategories != nil {
-			catMatches := slices.Contains(selectedCategories, category)
-			// If no match was found, skip this target.
-			if !catMatches {
-				continue
-			}
-		}
-
-		if uri == "" {
-			uri = name
+		if !bugcrowdCategorySelected(category, selectedCategories) {
+			continue
 		}
 
 		scopeElement := scope.ScopeElement{
-			Target:      uri,
+			Target:      chooseBugcrowdTarget(name, uri),
 			Description: description,
 			Category:    category,
 		}
@@ -979,6 +986,23 @@ func extractScopeFromTargetTable(scopeTableURL string, categories string, token 
 	}
 
 	return nil
+}
+
+func bugcrowdCategorySelected(category string, selectedCategories []string) bool {
+	if selectedCategories == nil {
+		return true
+	}
+	category = strings.ToLower(strings.TrimSpace(category))
+	return slices.Contains(selectedCategories, category) || slices.Contains(selectedCategories, scope.NormalizeCategory(category))
+}
+
+func chooseBugcrowdTarget(name, uri string) string {
+	name = strings.TrimSpace(name)
+	uri = strings.TrimSpace(uri)
+	if uri == "" || strings.Contains(name, "*") {
+		return name
+	}
+	return uri
 }
 
 // buildSessionCookieHeader returns the token as a Cookie header value.

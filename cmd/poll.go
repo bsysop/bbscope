@@ -14,6 +14,7 @@ import (
 	"github.com/sw33tLie/bbscope/v2/pkg/platforms"
 	bcplatform "github.com/sw33tLie/bbscope/v2/pkg/platforms/bugcrowd"
 	h1platform "github.com/sw33tLie/bbscope/v2/pkg/platforms/hackerone"
+	immunefiplatform "github.com/sw33tLie/bbscope/v2/pkg/platforms/immunefi"
 	itplatform "github.com/sw33tLie/bbscope/v2/pkg/platforms/intigriti"
 	ywhplatform "github.com/sw33tLie/bbscope/v2/pkg/platforms/yeswehack"
 	"github.com/sw33tLie/bbscope/v2/pkg/polling"
@@ -97,6 +98,15 @@ var pollCmd = &cobra.Command{
 			utils.Log.Info("Skipping YesWeHack: email, password, or otpsecret not found in config.")
 		}
 
+		// Immunefi
+		immunefiPoller := &immunefiplatform.Poller{}
+		authCfg := platforms.AuthConfig{}
+		if err := immunefiPoller.Authenticate(cmd.Context(), authCfg); err != nil {
+			utils.Log.Errorf("Immunefi auth failed: %v", err)
+		} else {
+			pollers = append(pollers, immunefiPoller)
+		}
+
 		if len(pollers) == 0 {
 			utils.Log.Info("No platforms to poll. Configure credentials in ~/.bbscope.yaml")
 			return nil
@@ -119,6 +129,7 @@ func init() {
 	pollCmd.PersistentFlags().StringP("delimiter", "d", " ", "Delimiter character to use for txt output format")
 	pollCmd.PersistentFlags().BoolP("bbp-only", "b", false, "Only fetch programs offering monetary rewards")
 	pollCmd.PersistentFlags().BoolP("private-only", "p", false, "Only fetch data from private programs")
+	pollCmd.PersistentFlags().Bool("active-only", false, "Exclude paused or suspended programs where the platform exposes activity status")
 	pollCmd.PersistentFlags().Bool("ai", false, "Enable LLM-assisted normalization (requires ai.api_key or OPENAI_API_KEY)")
 	pollCmd.PersistentFlags().String("program", "", "Only fetch scope for programs whose handle contains this string (e.g. 't-mobile')")
 	pollCmd.PersistentFlags().Bool("brief", false, "Fetch and update program briefs (descriptions). Off by default; run monthly with this flag")
@@ -134,10 +145,17 @@ func runPollWithPollers(cmd *cobra.Command, pollers []platforms.PlatformPoller) 
 	pvtOnly, _ := cmd.Flags().GetBool("private-only")
 	brief, _ := cmd.Flags().GetBool("brief")
 	programFilter, _ := cmd.Flags().GetString("program")
+	publicOnly, _ := cmd.Flags().GetBool("public-only")
+	if pvtOnly && publicOnly {
+		return fmt.Errorf("--private-only and --public-only cannot be used together")
+	}
+	activeOnly, _ := cmd.Flags().GetBool("active-only")
 	opts := platforms.PollOptions{
 		Categories:  categories,
 		BountyOnly:  bbpOnly,
 		PrivateOnly: pvtOnly,
+		PublicOnly:  publicOnly,
+		ActiveOnly:  activeOnly,
 		SkipBrief:   !brief,
 	}
 

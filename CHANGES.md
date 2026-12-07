@@ -98,3 +98,15 @@ Previously bbscope only distinguished "present in the platform's program list" (
 ### Operational note
 
 `bbscope poll --program <x>` must **not** be used to roll this out: a filtered poll passes only the matching handles to `SyncPlatformPrograms`, which marks every *other* program on that platform `disabled=1` and deletes their targets. Use a full per-platform poll.
+
+## Upstream Sync (2026-12)
+
+Merged 12 upstream commits (`81a2f52..c6f48c4`). Conflicts were resolved so both sides keep working:
+
+- **Upsert signature**: upstream added `programs.is_bbp` and `UpsertProgramEntriesWithType(..., isBBP, ...)`. The fork's brief and paused flag now go through the same call: `UpsertProgramEntriesWithType(ctx, url, platform, handle, brief, isBBP, paused, entries)`. The legacy `UpsertProgramEntries` wrapper passes an empty brief and `paused=false`.
+- **Paused vs `--active-only`**: upstream's new `--active-only` flag *drops* paused programs from the handle list, so `SyncPlatformPrograms` disables them **and deletes their targets**. The fork's default is unchanged: paused programs are still fetched and flagged `disabled=1` with scope kept. `--active-only` is available but not used by `update.sh`. HackerOne `includeProgram` keeps `submission_state=paused` unless `--active-only` is set (the upstream test was changed to match).
+- **Bugcrowd**: upstream's engagement extraction refactor (`appendScopeFromEngagementJSON`, wildcard-preserving `chooseBugcrowdTarget`, category filtering) is adopted. Paused detection and brief extraction moved into `applyEngagementStatusAndBrief` (unit-tested). The old `2FA_REQUIRED` placeholder is gone: upstream now returns an error when the compliance or brief endpoint is missing.
+- **Bugcrowd fetch-error URL fix**: on a fetch error, `FetchProgramScope` used to return `Url: "engagements/<x>"`. That never matches the stored URL, so upstream's "preserve program on failed fetch" protection (c6f48c4) did not work for Bugcrowd, and the program was disabled and wiped. It now returns the full URL.
+- **DB connection**: `db_password` still builds a keyword/value DSN. Without it, the URL goes through upstream's `NormalizeConnectionString`.
+
+Expect a one-time burst of Bugcrowd `scope_changes` on the first poll after deploying. `chooseBugcrowdTarget` now stores wildcard names (`*.example.com`) where the URI (`https://example.com`) used to be stored.

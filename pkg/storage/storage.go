@@ -29,6 +29,7 @@ CREATE TABLE IF NOT EXISTS programs (
 	platform  TEXT NOT NULL,
 	handle    TEXT NOT NULL,
 	url       TEXT NOT NULL UNIQUE,
+	is_bbp    INTEGER NOT NULL DEFAULT 0 CHECK (is_bbp IN (0,1)),
 	first_seen_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	last_seen_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
 	strict    INTEGER NOT NULL DEFAULT 0 CHECK (strict IN (0,1)),
@@ -52,6 +53,22 @@ CREATE TABLE IF NOT EXISTS targets_raw (
 );
 CREATE INDEX IF NOT EXISTS idx_targets_raw_program_id ON targets_raw(program_id);
 CREATE INDEX IF NOT EXISTS idx_targets_raw_program_bbp ON targets_raw(program_id, is_bbp);
+DO $$
+BEGIN
+	IF NOT EXISTS (
+		SELECT 1 FROM information_schema.columns
+		WHERE table_schema = current_schema()
+		AND table_name = 'programs'
+		AND column_name = 'is_bbp'
+	) THEN
+		ALTER TABLE programs ADD COLUMN is_bbp INTEGER NOT NULL DEFAULT 0 CHECK (is_bbp IN (0,1));
+		UPDATE programs p SET is_bbp = 1
+		WHERE EXISTS (
+			SELECT 1 FROM targets_raw t WHERE t.program_id = p.id AND t.is_bbp = 1
+		);
+	END IF;
+END $$;
+CREATE INDEX IF NOT EXISTS idx_programs_bbp ON programs(is_bbp);
 CREATE TABLE IF NOT EXISTS targets_ai_enhanced (
 	id                   SERIAL PRIMARY KEY,
 	target_id            INTEGER NOT NULL,
@@ -87,9 +104,57 @@ CREATE INDEX IF NOT EXISTS idx_targets_raw_in_scope ON targets_raw(program_id, i
 ALTER TABLE programs ADD COLUMN IF NOT EXISTS brief TEXT NOT NULL DEFAULT '';
 `
 
+// NormalizeConnectionString percent-encodes the user and password of a
+// postgres:// or postgresql:// URL so that passwords containing reserved
+// characters such as '#', '/', '?' or '@' are parsed correctly. Credentials
+// that are already percent-encoded are left as they are. Key/value DSNs and
+// URLs without credentials are returned unchanged.
+func NormalizeConnectionString(connectionString string) string {
+	var scheme string
+	for _, s := range []string{"postgres://", "postgresql://"} {
+		if len(connectionString) >= len(s) && strings.EqualFold(connectionString[:len(s)], s) {
+			scheme = connectionString[:len(s)]
+			break
+		}
+	}
+	if scheme == "" {
+		return connectionString
+	}
+
+	// Do not reinterpret a URL that Go can already parse. In particular, '@'
+	// is valid in a database path or query value; treating the last '@' in the
+	// whole string as the userinfo delimiter would corrupt those URLs.
+	if _, err := url.Parse(connectionString); err == nil {
+		return connectionString
+	}
+
+	rest := connectionString[len(scheme):]
+	// Invalid URLs with raw reserved characters in the password cannot be
+	// parsed structurally. For these, the final '@' is the only recoverable
+	// userinfo delimiter because an unescaped '@' may also occur in the password.
+	at := strings.LastIndex(rest, "@")
+	if at < 0 {
+		return connectionString
+	}
+	userinfo, hostAndRest := rest[:at], rest[at+1:]
+
+	username, password, hasPassword := strings.Cut(userinfo, ":")
+	if u, err := url.PathUnescape(username); err == nil {
+		username = u
+	}
+	if hasPassword {
+		if p, err := url.PathUnescape(password); err == nil {
+			password = p
+		}
+		return scheme + url.UserPassword(username, password).String() + "@" + hostAndRest
+	}
+	return scheme + url.User(username).String() + "@" + hostAndRest
+}
+
 func Open(connectionString string) (*DB, error) {
 	// connectionString is expected to be a valid Postgres connection URL or DSN
 	// e.g. "postgres://user:password@localhost/dbname?sslmode=disable"
+	connectionString = NormalizeConnectionString(connectionString)
 	db, err := sql.Open("postgres", connectionString)
 	if err != nil {
 		return nil, err
@@ -111,10 +176,29 @@ func Open(connectionString string) (*DB, error) {
 			return nil, err
 		}
 	}
-	if _, err := db.Exec(schema); err != nil {
+	if err := migrateSchema(db); err != nil {
 		return nil, fmt.Errorf("migrating schema: %w", err)
 	}
 	return &DB{sql: db}, nil
+}
+
+func migrateSchema(db *sql.DB) error {
+	tx, err := db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	// Serialize schema setup across concurrently starting bbscope processes.
+	// The transaction-scoped lock is released automatically on commit/rollback.
+	const migrationLockID int64 = 0x626273636f7065 // "bbscope"
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock($1)`, migrationLockID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(schema); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // createDatabase connects to the default "postgres" database and creates the target database
@@ -170,7 +254,7 @@ func (d *DB) Close() error {
 }
 
 // getOrCreateProgram handles the atomic retrieval or creation of a program entry.
-func (d *DB) getOrCreateProgram(ctx context.Context, programURL, platform, handle, brief string, paused bool) (int64, error) {
+func (d *DB) getOrCreateProgram(ctx context.Context, programURL, platform, handle, brief string, isBBP, paused bool) (int64, error) {
 	tx, err := d.sql.BeginTx(ctx, &sql.TxOptions{})
 	if err != nil {
 		return 0, err
@@ -179,16 +263,17 @@ func (d *DB) getOrCreateProgram(ctx context.Context, programURL, platform, handl
 
 	var programID int64
 	row := tx.QueryRowContext(ctx, `
-		INSERT INTO programs(platform, handle, url, brief, disabled, first_seen_at, last_seen_at)
-		VALUES($1,$2,$3,$4,$5,CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+		INSERT INTO programs(platform, handle, url, brief, is_bbp, disabled, first_seen_at, last_seen_at)
+		VALUES($1,$2,$3,$4,$5,$6,CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
 		ON CONFLICT(url) DO UPDATE SET
 			platform = excluded.platform,
 			handle = excluded.handle,
+			is_bbp = excluded.is_bbp,
 			last_seen_at = CURRENT_TIMESTAMP,
 			disabled = excluded.disabled,
 			brief = CASE WHEN excluded.brief != '' THEN excluded.brief ELSE programs.brief END
 		RETURNING id
-	`, platform, handle, programURL, brief, boolToInt(paused))
+	`, platform, handle, programURL, brief, boolToInt(isBBP), boolToInt(paused))
 	if err := row.Scan(&programID); err != nil {
 		return 0, fmt.Errorf("upserting program: %w", err)
 	}
@@ -196,11 +281,29 @@ func (d *DB) getOrCreateProgram(ctx context.Context, programURL, platform, handl
 	return programID, tx.Commit()
 }
 
-func (d *DB) UpsertProgramEntries(ctx context.Context, programURL, platform, handle, brief string, paused bool, entries []UpsertEntry) ([]Change, error) {
+// UpsertProgramEntries preserves the target-derived program classification used
+// by existing callers. Polling code that has authoritative program metadata
+// should use UpsertProgramEntriesWithType.
+func (d *DB) UpsertProgramEntries(ctx context.Context, programURL, platform, handle string, entries []UpsertEntry) ([]Change, error) {
+	isBBP := false
+	for _, entry := range entries {
+		if entry.IsBBP {
+			isBBP = true
+			break
+		}
+	}
+	return d.UpsertProgramEntriesWithType(ctx, programURL, platform, handle, "", isBBP, false, entries)
+}
+
+// UpsertProgramEntriesWithType stores authoritative program-level bounty
+// classification independently from per-target bounty eligibility. A non-empty
+// brief replaces the stored one; paused marks the program disabled while its
+// scope is retained (see CHANGES.md "Paused Program Detection").
+func (d *DB) UpsertProgramEntriesWithType(ctx context.Context, programURL, platform, handle, brief string, isBBP, paused bool, entries []UpsertEntry) ([]Change, error) {
 	now := time.Now().UTC()
 
 	// 1. Get or create program
-	programID, err := d.getOrCreateProgram(ctx, programURL, platform, handle, brief, paused)
+	programID, err := d.getOrCreateProgram(ctx, programURL, platform, handle, brief, isBBP, paused)
 	if err != nil {
 		return nil, fmt.Errorf("failed to get or create program: %w", err)
 	}
@@ -1132,9 +1235,9 @@ func (d *DB) ListEntries(ctx context.Context, opts ListOptions) ([]Entry, error)
 	}
 	switch opts.ProgramType {
 	case "bbp":
-		where += " AND EXISTS (SELECT 1 FROM targets_raw t2 WHERE t2.program_id = p.id AND t2.is_bbp = 1)"
+		where += " AND p.is_bbp = 1"
 	case "vdp":
-		where += " AND NOT EXISTS (SELECT 1 FROM targets_raw t2 WHERE t2.program_id = p.id AND t2.is_bbp = 1)"
+		where += " AND p.is_bbp = 0"
 	}
 
 	var query string
@@ -1513,14 +1616,13 @@ type PlatformStats struct {
 }
 
 // GetStats returns platform statistics. bbpFilter can be "bbp", "vdp", or "" for all.
-// A program is considered BBP if any of its targets has is_bbp = 1, otherwise VDP.
 func (d *DB) GetStats(ctx context.Context, bbpFilter string) ([]PlatformStats, error) {
 	programFilter := ""
 	switch bbpFilter {
 	case "bbp":
-		programFilter = "AND EXISTS (SELECT 1 FROM targets_raw t2 WHERE t2.program_id = p.id AND t2.is_bbp = 1)"
+		programFilter = "AND p.is_bbp = 1"
 	case "vdp":
-		programFilter = "AND NOT EXISTS (SELECT 1 FROM targets_raw t2 WHERE t2.program_id = p.id AND t2.is_bbp = 1)"
+		programFilter = "AND p.is_bbp = 0"
 	}
 
 	query := fmt.Sprintf(`

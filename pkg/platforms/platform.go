@@ -10,6 +10,8 @@ import (
 type PollOptions struct {
 	BountyOnly  bool
 	PrivateOnly bool
+	PublicOnly  bool
+	ActiveOnly  bool
 	Categories  string
 	SkipBrief   bool // when true, brief is not fetched/updated
 }

@@ -17,11 +17,12 @@ type ScopeElement struct {
 }
 
 type ProgramData struct {
-	Url        string
-	Brief      string
-	Paused     bool
-	InScope    []ScopeElement
-	OutOfScope []ScopeElement
+	Url            string
+	Brief          string
+	Paused         bool
+	OffersBounties *bool
+	InScope        []ScopeElement
+	OutOfScope     []ScopeElement
 }
 
 func PrintProgramScope(programScope ProgramData, outputFlags string, delimiter string, includeOOS bool) {
